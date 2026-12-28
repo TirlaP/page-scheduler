@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Page Scheduler</title>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body data-view="posts">
+
+<header class="board">
+  <h1>Page Scheduler</h1>
+  <div class="next" id="next" aria-live="polite"></div>
+  <div class="clock"><span class="time" id="clock"></span><span id="zone"></span></div>
+</header>
+
+<nav class="views" aria-label="Sections">
+  <button type="button" data-view="posts" aria-pressed="true">Posts</button>
+  <button type="button" data-view="compose" aria-pressed="false">New post</button>
+  <button type="button" data-view="pages" aria-pressed="false">Pages</button>
+</nav>
+
+<main>
+  <section class="pages" aria-labelledby="pages-title">
+    <div class="head">
+      <h2 id="pages-title">Pages</h2>
+      <button type="button" id="connect" class="quiet">Connect</button>
+    </div>
+    <div class="scroll" id="pages"></div>
+  </section>
+
+  <section class="posts" aria-labelledby="posts-title">
+    <div class="head">
+      <h2 id="posts-title">Posts</h2>
+      <button type="button" id="import" class="quiet">Import CSV</button>
+    </div>
+    <div class="filters" role="group" aria-label="Filter posts" id="filters"></div>
+    <div class="list" id="jobs"></div>
+    <div class="pager">
+      <span id="range"></span>
+      <button type="button" class="quiet" id="previous">Previous</button>
+      <button type="button" class="quiet" id="following">Next</button>
+    </div>
+  </section>
+
+  <section class="compose" aria-labelledby="compose-title">
+    <div class="head">
+      <h2 id="compose-title">New post</h2>
+      <span class="kind" id="kind"></span>
+    </div>
+    <form id="form" novalidate>
+      <div class="drop" id="drop">
+        <input type="file" id="files" multiple accept=".jpg,.jpeg,.png,.webp,.mp4,.mov">
+        <label for="files"><b>Choose files</b> or drop them here. One video, or up to 10 images.</label>
+        <ol id="chosen" hidden></ol>
+      </div>
+      <p class="problem mild" id="form-warning" role="status" hidden></p>
+      <div class="field grow">
+        <div class="labels"><label for="caption">Caption</label><span id="count" class="hint"></span></div>
+        <textarea id="caption" rows="4"></textarea>
+      </div>
+      <fieldset class="field">
+        <legend>Pages</legend>
+        <div class="picker" id="picker"></div>
+      </fieldset>
+      <fieldset class="field">
+        <legend>Post to</legend>
+        <div class="choices">
+          <label class="choice facebook"><input type="checkbox" name="platform" value="facebook" checked><span>Facebook</span></label>
+          <label class="choice instagram"><input type="checkbox" name="platform" value="instagram" checked><span>Instagram</span></label>
+        </div>
+      </fieldset>
+      <fieldset class="field">
+        <legend>Time</legend>
+        <div class="choices">
+          <label class="choice"><input type="radio" name="timing" value="slot" checked><span>Next free time</span></label>
+          <label class="choice"><input type="radio" name="timing" value="fixed"><span>Pick a time</span></label>
+        </div>
+        <input type="datetime-local" id="when" aria-label="Date and time" hidden>
+      </fieldset>
+      <p class="problem" id="form-problem" role="alert" hidden></p>
+      <button type="submit" class="main" id="submit">Schedule post</button>
+    </form>
+  </section>
+</main>
+
+<p class="toast" id="toast" role="status" hidden></p>
+
+<dialog id="dialog" aria-labelledby="dialog-title">
+  <form method="dialog" id="dialog-form" novalidate>
+    <h2 id="dialog-title"></h2>
+    <div id="dialog-body"></div>
+    <p class="problem" id="dialog-problem" role="alert" hidden></p>
+    <div class="actions">
+      <button type="button" class="quiet" id="dialog-close">Close</button>
+      <button type="submit" class="main" id="dialog-ok"></button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>
