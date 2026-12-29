@@ -95,9 +95,11 @@ When we checked, the privacy policy was the only thing listed. Meta's documentat
 
 ## 8. Make a test post
 
-1. In Page Scheduler, add a photo and a short caption, tick one page and choose **Pick a time**, a few minutes from now.
-2. Wait until it shows **Posted**.
-3. Open the page in a private browser window, where you are not logged in. If you can see the post there, everyone can.
+1. In Page Scheduler, add a photo and a short caption, and tick one page.
+2. Facebook and Instagram are both ticked at the start. Keep both to test both, or untick the one you don't want. If the page has no linked Instagram, untick Instagram.
+3. Choose **Pick a time**, set it a few minutes from now and click **Schedule post**.
+4. Wait until it shows **Posted**. With both ticked, you get one line for Facebook and one for Instagram.
+5. Open the page in a private browser window, where you are not logged in. If you can see the post there, everyone can.
 
 Then do the same with a short vertical video.
 
@@ -111,7 +113,7 @@ The normal login stops working from `localhost` once the Meta app is published. 
 
 1. Open Meta's [Graph API Explorer](https://developers.facebook.com/tools/explorer/) and choose your app under **Meta App** in the upper right.
 2. Choose a user token, add the six permissions from step 5, create the token and confirm in the Facebook window.
-3. Copy the token. In Page Scheduler, click **Reconnect**, open **Paste a token instead** and paste it.
+3. Copy the token. In Page Scheduler, click **Reconnect**, open **The login doesn't work? Paste a token instead**, paste it and click **Use this token**.
 
 **Use a public https address.** If you run the app on a server with its own address, the normal login keeps working. See step 4.
 

@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -30,6 +31,7 @@ from .scheduling import InputError
 log = logging.getLogger("scheduler")
 STATIC = Path(__file__).parent / "static"
 LOCAL_HOSTS = {"localhost", "127.0.0.1"}
+PROXY_HEADERS = ("x-forwarded-for", "forwarded", "x-forwarded-host", "x-forwarded-proto", "x-real-ip")
 STATUSES = ("scheduled", "publishing", "published", "failed", "unknown", "missed", "cancelled")
 REEL_SETTLE_SECONDS = 10 * 60  # a reel Meta hasn't begun to publish by then won't appear by itself
 STATE_SECONDS = 15 * 60  # how long a started Facebook login stays valid
@@ -55,6 +57,12 @@ def check_config() -> None:
     if outside and not config.DASHBOARD_PASSWORD:
         raise RuntimeError(f"Set DASHBOARD_PASSWORD in .env first. The app is set up for {', '.join(outside)}, "
                            "so without a password anyone could post to your pages.")
+
+
+try:
+    check_config()  # here as well, because a problem found during startup is printed as a long technical error
+except RuntimeError as problem:
+    sys.exit(f"Page Scheduler can't start. {problem}")
 
 
 @asynccontextmanager
@@ -123,6 +131,9 @@ def _refusal(request: Request) -> JSONResponse | None:
     path = request.url.path
     if path == "/health" or path.startswith("/media/"):
         return None
+    if not config.DASHBOARD_PASSWORD and any(name in request.headers for name in PROXY_HEADERS):
+        return _error(403, "This request came through a proxy, so other people may be able to reach the dashboard. "
+                           "Set DASHBOARD_PASSWORD in the .env file and restart the app.")
     if config.DASHBOARD_PASSWORD and not _password_ok(request):
         return _error(401, "Enter the dashboard password. Any username works.",
                       {"WWW-Authenticate": 'Basic realm="Page Scheduler", charset="UTF-8"'})
@@ -196,13 +207,14 @@ def media(name: str):
 
 # ---- dashboard data --------------------------------------------------------
 
-JOB_QUERY = ("SELECT j.*, p.kind, p.caption, p.files, a.name page_name, a.ig_name FROM jobs j "
+JOB_QUERY = ("SELECT j.*, p.kind, p.caption, p.files, a.name page_name, a.ig_name, a.removed page_removed FROM jobs j "
              "JOIN posts p ON p.id=j.post_id JOIN accounts a ON a.page_id=j.page_id ")
 
 
 def _job(row) -> dict:
     return {key: row[key] for key in ("id", "post_id", "page_id", "page_name", "ig_name", "platform", "due_at", "status",
-                                      "error", "remote_id", "kind", "caption")} | {"file_count": len(json.loads(row["files"]))}
+                                      "error", "remote_id", "kind", "caption", "version")} | {
+        "page_removed": bool(row["page_removed"]), "file_count": len(json.loads(row["files"]))}
 
 
 @app.get("/api/status")
@@ -219,7 +231,7 @@ def pages():
     start = datetime.now(config.TZ).replace(hour=0, minute=0, second=0, microsecond=0)
     end = start + timedelta(days=1)
     with db.connect() as con:
-        accounts = con.execute("SELECT page_id,name,ig_id,ig_name,slots FROM accounts ORDER BY name COLLATE NOCASE").fetchall()
+        accounts = con.execute("SELECT page_id,name,ig_id,ig_name,slots FROM accounts WHERE NOT removed ORDER BY name COLLATE NOCASE").fetchall()
         jobs = con.execute("SELECT page_id,due_at,status FROM jobs WHERE due_at>=? AND due_at<? AND status!='cancelled'",
                            (int(start.timestamp()), int(end.timestamp()))).fetchall()
     today: dict[str, list] = {}
@@ -238,16 +250,42 @@ class Times(BaseModel):
 def set_times(page_id: str, body: Times):
     times = scheduling.parse_slots(body.times)
     with db.connect() as con:
-        if not con.execute("UPDATE accounts SET slots=? WHERE page_id=?", (",".join(times), page_id)).rowcount:
+        if not con.execute("UPDATE accounts SET slots=? WHERE page_id=? AND NOT removed", (",".join(times), page_id)).rowcount:
             raise Problem(404, "This page is not connected.")
     return {"times": times}
 
 
+@app.delete("/api/pages/{page_id}")
+def remove_page(page_id: str):
+    """Forgets the page and its token here. Nothing is deleted on Facebook, and the history stays."""
+    with db.connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        if not con.execute("SELECT 1 FROM accounts WHERE page_id=? AND NOT removed", (page_id,)).fetchone():
+            raise Problem(404, "This page is not connected.")
+        if con.execute("SELECT 1 FROM jobs WHERE page_id=? AND status='publishing'", (page_id,)).fetchone():
+            raise Problem(409, "A post for this page is being sent right now. Wait until it is done, then try again.")
+        cancelled = con.execute("UPDATE jobs SET status='cancelled', updated_at=? WHERE page_id=? AND status='scheduled'",
+                                (int(time.time()), page_id)).rowcount
+        con.execute("UPDATE accounts SET removed=1, page_token='' WHERE page_id=?", (page_id,))
+    return {"cancelled": cancelled}
+
+
 # ---- posts and jobs --------------------------------------------------------
+
+def _submission(kind: str, given: str) -> str:
+    """The random ID the dashboard sends with a form. Empty means the caller doesn't use one."""
+    if given and not re.fullmatch(r"[\w-]{8,64}", given):
+        raise InputError("The form could not be read. Reload the page and try again")
+    return given and f"{kind}:{given}"
+
 
 @app.post("/api/posts")
 def create_post(caption: str = Form(""), pages: list[str] = Form([]), platforms: list[str] = Form([]),
-                when: str = Form(""), files: list[UploadFile] = File([])):
+                when: str = Form(""), submission: str = Form(""), files: list[UploadFile] = File([])):
+    submission = _submission("post", submission)
+    with db.connect() as con:
+        if first := db.first_result(con, submission):
+            return first
     files = [f for f in files if f.filename]
     scheduling.kind_of([f.filename for f in files])  # refuse a wrong mix before copying anything
     due = scheduling.parse_when(when) if when.strip() else None
@@ -256,20 +294,27 @@ def create_post(caption: str = Form(""), pages: list[str] = Form([]), platforms:
         for upload in files:
             stored.append(scheduling.store_media(upload.file, upload.filename))
         with db.connect() as con:
-            post_id = scheduling.create_post(con, page_ids=pages, platforms=platforms, caption=caption,
-                                             files=stored, when=due)
-            jobs = [_job(r) for r in con.execute(JOB_QUERY + "WHERE j.post_id=? ORDER BY j.due_at, j.id", (post_id,))]
+            con.execute("BEGIN IMMEDIATE")
+            first = db.first_result(con, submission)  # the same form may have come in while we copied
+            if not first:
+                post_id = scheduling.create_post(con, page_ids=pages, platforms=platforms, caption=caption,
+                                                 files=stored, when=due)
+                rows = con.execute(JOB_QUERY + "WHERE j.post_id=? ORDER BY j.due_at, j.id", (post_id,)).fetchall()
+                result = {"post_id": post_id, "jobs": [_job(row) for row in rows]}
+                db.keep_result(con, submission, result)
     except Exception:
-        for name in stored:
-            (config.MEDIA / name).unlink(missing_ok=True)
+        scheduling.delete_media(stored)
         raise
-    return {"post_id": post_id, "jobs": jobs}
+    if first:
+        scheduling.delete_media(stored)
+    return first or result
 
 
 @app.post("/api/import")
-def import_csv(file: UploadFile = File(...)):
+def import_csv(file: UploadFile = File(...), submission: str = Form("")):
+    submission = _submission("import", submission)
     try:
-        return {"posts": scheduling.import_csv(file.file.read().decode("utf-8-sig"))}
+        return {"posts": scheduling.import_csv(file.file.read().decode("utf-8-sig"), submission)}
     except UnicodeDecodeError:
         raise InputError("This file is not plain text in UTF-8. In Excel, save it as 'CSV UTF-8'") from None
     except csv.Error:
@@ -296,7 +341,7 @@ def list_jobs(status: str = "", page: int = 1, per_page: int = 20):
 
 def _get_job(con, job_id: int):
     con.execute("BEGIN IMMEDIATE")  # the worker can't pick up the job between our check and our change
-    row = con.execute("SELECT j.*, a.slots, a.name, a.page_token FROM jobs j JOIN accounts a ON a.page_id=j.page_id WHERE j.id=?",
+    row = con.execute("SELECT j.*, a.slots, a.name, a.page_token, a.removed page_removed FROM jobs j JOIN accounts a ON a.page_id=j.page_id WHERE j.id=?",
                       (job_id,)).fetchone()
     if not row:
         raise Problem(404, "This post is no longer in the list.")
@@ -336,6 +381,7 @@ def reschedule(job_id: int, body: Reschedule):
 class Retry(BaseModel):
     when: str = ""  # empty = now
     checked_page: bool = False
+    version: int | None = None  # the job's version on the screen where the person decided
 
 
 def _ask_about_reel(job) -> str:
@@ -359,11 +405,15 @@ def retry(job_id: int, body: Retry):
     due = scheduling.parse_when(body.when) if body.when.strip() else int(time.time())
     with db.connect() as con:
         before = _get_job(con, job_id)
+    if body.version is not None and body.version != before["version"]:
+        raise Problem(409, "This post has changed since you opened this window. Close it and look at the status again.")
+    if before["page_removed"]:
+        raise Problem(409, "This page was removed. Connect it again first.")
     unclear_reel = before["status"] == "unknown" and before["video_id"]
     live = _ask_about_reel(before) if unclear_reel else ""  # asks Meta, so not inside a transaction
     with db.connect() as con:
         job = _get_job(con, job_id)
-        if (job["status"], job["updated_at"]) != (before["status"], before["updated_at"]):
+        if job["version"] != before["version"]:
             raise Problem(409, "This post has just changed. Look at its status again.")
         if live:
             con.execute("UPDATE jobs SET status='published', remote_id=?, error=NULL, updated_at=? WHERE id=?",
@@ -415,7 +465,7 @@ def _connect(token: str) -> str:
                 "INSERT INTO accounts(page_id,name,page_token,ig_id,ig_name,connected_at) "
                 "VALUES (:page_id,:name,:page_token,:ig_id,:ig_name,:now) ON CONFLICT(page_id) DO UPDATE SET "
                 "name=excluded.name, page_token=excluded.page_token, ig_id=excluded.ig_id, ig_name=excluded.ig_name, "
-                "connected_at=excluded.connected_at", page | {"now": now})
+                "connected_at=excluded.connected_at, removed=0", page | {"now": now})
     linked = sum(1 for page in found if page["ig_id"])
     return f"Connected {len(found)} {'page' if len(found) == 1 else 'pages'}, {linked} with Instagram."
 

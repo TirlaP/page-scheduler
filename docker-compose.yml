@@ -1,7 +1,9 @@
 services:
   scheduler:
     build: .
-    env_file: .env
+    env_file:
+      - path: .env
+        format: raw   # keeps a $ in a password as it is, needs Docker Compose 2.30 or newer
     restart: unless-stopped
     ports:
       - "127.0.0.1:8000:8000"   # this computer only

@@ -82,6 +82,19 @@ function toast(text, wrong = false) {
   toastTimer = setTimeout(() => { box.hidden = true; }, wrong ? 12000 : 5000);
 }
 
+// A random ID for one submission. It stays the same while the same content is sent again, even after a
+// reload, so a lost answer can't lead to a second copy. Forgotten once the app has said yes.
+function submissionId(kind, parts) {
+  const print = JSON.stringify(parts);
+  const last = JSON.parse(sessionStorage.getItem(kind) || "{}");
+  if (last.print === print) return last.id;
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  sessionStorage.setItem(kind, JSON.stringify({ print, id }));
+  return id;
+}
+const submitted = (kind) => sessionStorage.removeItem(kind);
+const fileParts = (file) => [file.name, file.size, file.lastModified];
+
 function problem(id, text) {
   $(id).textContent = text || "";
   $(id).hidden = !text;
@@ -89,7 +102,7 @@ function problem(id, text) {
 
 /* ---- dates, always in the time zone of the app, not of this browser ---- */
 
-// "2027-01-15 18:00"
+// "2035-01-15 18:00"
 function stamp(seconds) {
   return new Intl.DateTimeFormat("sv-SE", {
     timeZone: state.timezone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
@@ -185,7 +198,10 @@ function drawPages() {
       el("span", { class: "name", text: page.name, title: page.name }),
       el("button", { type: "button", class: "link", text: page.times.length ? "Edit times" : "Set times",
         "aria-label": `Set daily times for ${page.name}`, onclick: () => timesDialog(page) })),
-    el("p", { class: "handle", text: page.has_instagram ? `@${page.instagram || "instagram"}` : "No Instagram linked" }),
+    el("div", { class: "row" },
+      el("span", { class: "handle", text: page.has_instagram ? `@${page.instagram || "instagram"}` : "No Instagram linked" }),
+      el("button", { type: "button", class: "link soft", text: "Remove", "aria-label": `Remove ${page.name}`,
+        onclick: () => removeDialog(page) })),
     el("p", { class: page.times.length ? "times time" : "handle", text: page.times.join("  ") || "No daily times yet" }),
     dayLine(page),
   )) : [el("div", { class: "empty" },
@@ -247,7 +263,7 @@ function jobRow(job) {
     el("div", { class: "buttons" },
       job.status === "scheduled" && link("Move", moveDialog),
       job.status === "scheduled" && link("Cancel", cancelDialog),
-      wrong && link("Send again", retryDialog)));
+      wrong && !job.page_removed && link("Send again", retryDialog)));
 }
 
 function drawJobs(answer) {
@@ -310,28 +326,44 @@ async function refresh() {
 /* ---- dialogs ---- */
 
 // onOk returns the text for the toast. If it throws, the dialog stays open and shows why.
-function openDialog({ title, body, ok, onOk, close = "Close" }) {
+// While it works, the dialog can't be closed or changed, so nobody starts the same thing twice.
+let working = false;
+function setWorking(on) {
+  working = on;
+  $("dialog-ok").disabled = on;
+  $("dialog-close").disabled = on;
+  $("dialog-body").inert = on;
+  $("dialog").setAttribute("closedby", on ? "none" : "closerequest");
+}
+$("dialog").addEventListener("cancel", (event) => { if (working) event.preventDefault(); });
+$("dialog").addEventListener("close", () => { if (working) $("dialog").showModal(); }); // if a browser closes it anyway
+addEventListener("keydown", (event) => { if (working && event.key === "Escape") event.preventDefault(); }, true);
+
+function openDialog({ title, body, ok, onOk, close = "Close", busy = ok }) {
   $("dialog-title").textContent = title;
   $("dialog-body").replaceChildren(...body.filter(Boolean));
   $("dialog-ok").textContent = ok || "";
   $("dialog-ok").hidden = !ok;
-  $("dialog-ok").disabled = false;
+  setWorking(false);
   $("dialog-close").textContent = close;
   problem("dialog-problem");
   $("dialog-form").onsubmit = async (event) => {
     event.preventDefault();
-    if (!ok || $("dialog-ok").disabled) return;
-    $("dialog-ok").disabled = true;
+    if (!ok || working || $("dialog-ok").hidden) return;
+    setWorking(true);
+    $("dialog-ok").textContent = busy;
     problem("dialog-problem");
     try {
       const text = await onOk();
+      setWorking(false);
       $("dialog").close();
       toast(text);
-      refresh();
     } catch (error) {
+      setWorking(false);
       problem("dialog-problem", error.message);
     }
-    $("dialog-ok").disabled = false;
+    $("dialog-ok").textContent = ok;
+    refresh();
   };
   $("dialog").showModal();
 }
@@ -359,6 +391,20 @@ function timesDialog(page) {
     onOk: async () => {
       const { times } = await send(`/api/pages/${encodeURIComponent(page.page_id)}/times`, { times: input.value }, "PUT");
       return times.length ? `${page.name} now posts at ${times.join(", ")}` : `${page.name} has no daily times now`;
+    },
+  });
+}
+
+function removeDialog(page) {
+  openDialog({
+    title: `Remove ${page.name}?`, ok: "Remove page", close: "Keep it",
+    body: [
+      el("p", { text: "Its scheduled posts are cancelled and its access token is deleted from this computer." }),
+      el("p", { text: "Nothing is deleted on Facebook or Instagram, and past posts stay in this list. To bring the page back, connect it again." }),
+    ],
+    onOk: async () => {
+      const { cancelled } = await api(`/api/pages/${encodeURIComponent(page.page_id)}`, { method: "DELETE" });
+      return `${page.name} removed${cancelled ? `, ${many(cancelled, "scheduled post")} cancelled` : ""}`;
     },
   });
 }
@@ -412,7 +458,7 @@ function retryDialog(job) {
     ],
     onOk: async () => {
       const when = time.value();
-      const answer = await send(`/api/jobs/${job.id}/retry`, { when, checked_page: checked.checked });
+      const answer = await send(`/api/jobs/${job.id}/retry`, { when, checked_page: checked.checked, version: job.version });
       if (answer.status === "published") return "Facebook says this reel is already live, so it was not sent again";
       return when ? "Scheduled again" : "It goes out within a minute";
     },
@@ -452,7 +498,7 @@ function connectDialog() {
 function importDialog() {
   const input = el("input", { type: "file", accept: ".csv,text/csv" });
   openDialog({
-    title: "Import posts from a CSV file", ok: "Import posts",
+    title: "Import posts from a CSV file", ok: "Import posts", busy: "Importing",
     body: [
       el("p", { text: "First copy the images and videos into the folder data/inbox." }),
       el("p", { text: "The file needs these columns: when, pages, platforms, caption, files. Leave when empty to use the next free time. examples/posts.csv shows how." }),
@@ -462,8 +508,11 @@ function importDialog() {
     onOk: async () => {
       if (!input.files.length) throw new Error("Choose a CSV file first.");
       const data = new FormData();
+      data.append("submission", submissionId("import", fileParts(input.files[0])));
       data.append("file", input.files[0]);
-      return `Imported ${many((await api("/api/import", { method: "POST", body: data })).posts, "post")}`;
+      const { posts } = await api("/api/import", { method: "POST", body: data });
+      submitted("import");
+      return `Imported ${many(posts, "post")}`;
     },
   });
 }
@@ -535,15 +584,24 @@ function drawKind() {
 }
 
 function addFiles(files) {
+  if (sending) return;
   chosen.push(...files);
   [...files].forEach(measure);
   drawFiles();
 }
 
+let sending = false;
+function setSending(on) {
+  sending = on;
+  $("form").inert = on; // what you type now would be lost when the form is cleared
+  $("form").classList.toggle("sending", on);
+  $("submit").disabled = on;
+}
+
 async function submitPost(event) {
   event.preventDefault();
   const button = $("submit");
-  if (button.disabled) return;
+  if (sending) return;
   problem("form-problem");
   const fixed = document.querySelector("[name=timing]:checked").value === "fixed";
   if (fixed && !$("when").value) {
@@ -553,13 +611,16 @@ async function submitPost(event) {
   const data = new FormData();
   data.append("caption", $("caption").value);
   data.append("when", fixed ? $("when").value : "");
-  picked.forEach((id) => data.append("pages", id));
+  [...picked].sort().forEach((id) => data.append("pages", id));
   document.querySelectorAll("[name=platform]:checked").forEach((box) => data.append("platforms", box.value));
+  const parts = [...data.entries()].concat(chosen.map(fileParts));
+  data.append("submission", submissionId("post", parts));
   chosen.forEach((file) => data.append("files", file));
-  button.disabled = true;
+  setSending(true);
   button.textContent = chosen.length ? "Copying files" : "Scheduling";
   try {
     const { jobs } = await api("/api/posts", { method: "POST", body: data });
+    submitted("post");
     const onPages = new Set(jobs.map((job) => job.page_id)).size;
     toast(`Scheduled for ${said(jobs[0].due_at)}${onPages > 1 ? `, first of ${onPages} pages` : ""}`);
     chosen = [];
@@ -570,7 +631,7 @@ async function submitPost(event) {
     problem("form-problem", error.message);
     $("form-problem").scrollIntoView({ block: "nearest" });
   }
-  button.disabled = false;
+  setSending(false);
   button.textContent = "Schedule post";
 }
 
@@ -602,6 +663,9 @@ for (const name of ["dragover", "dragleave", "drop"]) {
     if (name === "drop") addFiles(event.dataTransfer.files);
   });
 }
+
+for (const name of ["dragover", "drop"]) addEventListener(name, (event) => event.preventDefault()); // a missed drop would open the file
+addEventListener("beforeunload", (event) => { if (working || sending) event.preventDefault(); });
 
 let resizeTimer;
 addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(refresh, 200); });

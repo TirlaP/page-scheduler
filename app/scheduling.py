@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -43,7 +43,13 @@ def parse_when(text: str) -> int:
     try:
         when = datetime.fromisoformat(text.strip())
     except ValueError:
-        raise InputError(f"'{text}' is not a date. Use 2027-01-15 18:00") from None
+        raise InputError(f"'{text}' is not a date. Use a date and time like 2035-01-15 18:00") from None
+    try:
+        date.fromisoformat(text.strip())
+    except ValueError:
+        pass  # good, there is more than a date
+    else:
+        raise InputError(f"'{text}' has no time. Use a date and time like 2035-01-15 18:00")
     if when.tzinfo is None:
         when = when.replace(tzinfo=config.TZ)
     if when.timestamp() < time.time() - 60:
@@ -116,7 +122,7 @@ def kind_of(names: list[str]) -> str:
 
 def create_post(con, *, page_ids: list[str], platforms: list[str], caption: str, files: list[str], when: int | None) -> int:
     kind = kind_of(files)
-    caption = caption.strip()
+    caption = caption.replace("\r\n", "\n").replace("\r", "\n").strip()  # browsers send two characters per line break
     if kind == "text" and not caption:
         raise InputError("Write some text or add a file")
     if not page_ids:
@@ -131,7 +137,7 @@ def create_post(con, *, page_ids: list[str], platforms: list[str], caption: str,
         con.execute("BEGIN IMMEDIATE")  # nobody else can take the same free slot
     targets = []  # check every page before writing anything
     for page_id in dict.fromkeys(page_ids):
-        account = con.execute("SELECT * FROM accounts WHERE page_id=?", (page_id,)).fetchone()
+        account = con.execute("SELECT * FROM accounts WHERE page_id=? AND NOT removed", (page_id,)).fetchone()
         if not account:
             raise InputError(f"Page {page_id} is not connected")
         if "instagram" in platforms and not account["ig_id"]:
@@ -147,8 +153,14 @@ def create_post(con, *, page_ids: list[str], platforms: list[str], caption: str,
     return post_id
 
 
-def import_csv(text: str) -> int:
-    """All rows or none, so a typo in row 40 never leaves half a file scheduled."""
+def import_csv(text: str, submission: str = "") -> int:
+    """All rows or none, so a typo in row 40 never leaves half a file scheduled.
+
+    The same submission ID a second time imports nothing and returns the first count.
+    """
+    with db.connect() as con:
+        if (count := db.first_result(con, submission)) is not None:
+            return count
     reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")), strict=True)
     try:
         rows = list(reader)
@@ -165,24 +177,31 @@ def import_csv(text: str) -> int:
     number = 0
     try:
         with db.connect() as con:
-            accounts = con.execute("SELECT page_id,name FROM accounts").fetchall()
+            accounts = con.execute("SELECT page_id,name FROM accounts WHERE NOT removed").fetchall()
         # Copy all files first. Copying big videos inside the transaction would lock out the worker.
         posts = []
         for number, row in enumerate(rows, start=2):
             posts.append(_read_row(accounts, row, stored))
         with db.connect() as con:
-            for number, post in enumerate(posts, start=2):
-                create_post(con, **post)
+            con.execute("BEGIN IMMEDIATE")
+            count = db.first_result(con, submission)  # the same form may have come in while we copied
+            if count is None:
+                for number, post in enumerate(posts, start=2):
+                    create_post(con, **post)
+                db.keep_result(con, submission, len(rows))
+        if count is not None:
+            delete_media(stored)
+            return count
     except InputError as exc:
-        _delete_media(stored)
+        delete_media(stored)
         raise InputError(f"Row {number}: {exc}") from None
     except Exception:
-        _delete_media(stored)
+        delete_media(stored)
         raise
     return len(rows)
 
 
-def _delete_media(names: list[str]) -> None:
+def delete_media(names: list[str]) -> None:
     for name in names:
         (config.MEDIA / name).unlink(missing_ok=True)
 
